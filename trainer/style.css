@@ -19,7 +19,7 @@ p { line-height: 1.5; margin: 8px 0; }
 label { display: block; margin: 14px 0 4px; font-weight: 600; font-size: 14px; }
 input, select { font: inherit; padding: 10px 12px; border: 1px solid #c7c7cc; border-radius: 10px; width: 100%; background: #fff; }
 .row { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 20px; }
-button { font: inherit; font-weight: 600; padding: 12px 20px; border-radius: 999px; border: 0; cursor: pointer; background: var(--accent); color: #fff; min-height: 44px; }
+button { touch-action: manipulation; font: inherit; font-weight: 600; padding: 12px 20px; border-radius: 999px; border: 0; cursor: pointer; background: var(--accent); color: #fff; min-height: 44px; }
 button.secondary { background: #e5e5ea; color: var(--ink); }
 button:focus-visible { outline: 3px solid #7ab3ff; outline-offset: 2px; }
 .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 12px; margin: 16px 0; }

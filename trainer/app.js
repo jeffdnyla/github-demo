@@ -41,7 +41,49 @@
     catch { return blank(); }
   }
   let db = load();
-  const save = () => localStorage.setItem(STORE_KEY, JSON.stringify(db));
+  const save = () => { try { localStorage.setItem(STORE_KEY, JSON.stringify(db)); } catch { /* storage unavailable */ } };
+
+  // ---------- account sync (only when hosted as a Claude artifact) ----------
+  // Each item is one private document under data/users/<id>: profile, calib,
+  // s-0001…, a-001… . Without the host, the app uses localStorage only.
+  let remote = null; // collection reference, once connected
+  let busy = false; // true while a test or session is on screen
+  const pad = (n, w) => String(n).padStart(w, '0');
+  const docs = () => {
+    const out = {};
+    if (db.profile) out.profile = db.profile;
+    if (db.calib) out.calib = db.calib;
+    db.sessions.forEach((s) => { out['s-' + pad(s.index, 4)] = s; });
+    db.acuity.forEach((a, i) => { out['a-' + pad(i + 1, 3)] = a; });
+    return out;
+  };
+  async function put(id, body) {
+    if (!remote) return;
+    try { await remote.doc(id).set(JSON.parse(JSON.stringify(body))); }
+    catch (e) { console.warn('sync failed', id, e && e.code); }
+  }
+  async function connect() {
+    if (!window.claude?.use) return;
+    try {
+      const [store, user] = await Promise.all([claude.use('db'), claude.use('user')]);
+      const id = store && user ? await user.id() : null;
+      if (!id) return;
+      const col = store.collection('data/users/' + id);
+      const snap = await Promise.race([col.get(), sleep(10000).then(() => null)]);
+      if (!snap || snap.metadata.fromCache) return; // can't confirm what's stored: don't overwrite
+      remote = col;
+      const got = Object.fromEntries(snap.docs.map((d) => [d.id, d.data()]));
+      const merged = Object.assign({}, docs(), got);
+      db = {
+        profile: merged.profile || null, calib: merged.calib || null,
+        sessions: Object.keys(merged).filter((k) => k.startsWith('s-')).sort().map((k) => merged[k]),
+        acuity: Object.keys(merged).filter((k) => k.startsWith('a-')).sort().map((k) => merged[k]),
+      };
+      save();
+      for (const [k, v] of Object.entries(docs())) if (!(k in got)) await put(k, v); // upload local-only items
+      if (!busy && Object.keys(got).length) boot();
+    } catch (e) { console.warn('account sync unavailable', e && e.code); }
+  }
 
   // ---------- geometry ----------
   // CSS px per degree of visual angle at the calibrated viewing distance.
@@ -127,6 +169,7 @@
       <div class="hud"><span class="t">${esc(title)}</span><span class="n"></span></div>
       <canvas></canvas><div class="prompt"></div><div class="answers"></div></div>`);
     document.body.appendChild(stage);
+    busy = true;
     const canvas = stage.querySelector('canvas');
     const dpr = window.devicePixelRatio || 1;
     const css = Math.min(window.innerWidth, window.innerHeight - 160);
@@ -144,7 +187,7 @@
       stage, canvas, ctx, dpr, blankImg, fixation,
       hud: (t) => { stage.querySelector('.n').textContent = t; },
       prompt: (t) => { stage.querySelector('.prompt').textContent = t; },
-      close: () => stage.remove(),
+      close: () => { stage.remove(); busy = false; },
       // Show an image for exactly n refresh frames.
       async show(img, frames) { ctx.putImageData(img, 0, 0); await nextFrame(); for (let i = 1; i < frames; i++) await nextFrame(); },
       ask(options) {
@@ -277,7 +320,7 @@
     // ETDRS letter-by-letter scoring: 0.02 logMAR per letter, starting line 1.0.
     const logMAR = +(1.1 - 0.02 * correctTotal).toFixed(2);
     const rec = { date: new Date().toISOString(), label, logMAR, snellen: `20/${Math.round(20 * Math.pow(10, logMAR))}`, screenLimited: limited };
-    db.acuity.push(rec); save();
+    db.acuity.push(rec); save(); put('a-' + pad(db.acuity.length, 3), rec);
     return rec;
   }
 
@@ -295,11 +338,12 @@
     st.close();
     if (!contrast) return home('Session stopped. Nothing was saved.');
 
-    db.sessions.push({
+    const rec = {
       date: new Date().toISOString(), index: n + 1, frameMs: +frameMs.toFixed(2),
       minutes: +((performance.now() - start) / 60000).toFixed(1), contrast, speed,
-    });
-    save();
+    };
+    db.sessions.push(rec);
+    save(); put('s-' + pad(rec.index, 4), rec);
     const k = db.sessions.length;
     if (k === PROGRAM_SESSIONS) return acuityPrompt('final', 'Program complete. Take your final near-acuity test.');
     if (k % 10 === 0) return acuityPrompt(`after ${k}`, `${k} sessions done. Time for a progress acuity check.`);
@@ -324,7 +368,7 @@
     el.onsubmit = (e) => {
       e.preventDefault();
       db.profile = { age: +el.querySelector('#age').value, add: el.querySelector('#add').value || null, rxDate: el.querySelector('#rx').value || null, readers: el.querySelector('#readers').value, created: new Date().toISOString() };
-      save(); calibrate();
+      save(); put('profile', db.profile); calibrate();
     };
   }
 
@@ -344,7 +388,7 @@
     slider.oninput = set; set();
     el.querySelector('#ok').onclick = () => {
       db.calib = { pxPerMm: w / CARD_WIDTH_MM, distanceMm: +el.querySelector('#dist').value * 10, dpr: window.devicePixelRatio || 1 };
-      save();
+      save(); put('calib', db.calib);
       db.acuity.length ? home('Calibration saved.') : acuityPrompt('baseline', 'First, measure your starting near vision.');
     };
   }
@@ -401,27 +445,50 @@
         <button class="secondary" id="reset">Reset</button></div>
       <h2>Contrast threshold (lower is better)</h2>${chart(cs, { invert: true, fmt: (v) => (v * 100).toFixed(1) + '%' })}
       <h2>Processing speed (ms, lower is better)</h2>${chart(sp, { invert: true, fmt: (v) => v + ' ms' })}
-      <p class="muted">Keyboard: 1/2 for intervals, arrow keys for direction, Esc to stop. Data stays in this browser.</p></div>`);
+      <p class="muted">Keyboard: 1/2 for intervals, arrow keys for direction, Esc to stop. ${remote ? 'Progress is saved privately to your account.' : 'Progress is saved in this browser.'}</p></div>`);
     el.querySelector('#start').onclick = runSession;
     el.querySelector('#acuity').onclick = () => acuityPrompt(`check ${a.length}`, 'Measure your near vision now.');
     el.querySelector('#cal').onclick = calibrate;
     el.querySelector('#csv').onclick = exportCsv;
     el.querySelector('#reset').onclick = () => {
-      if (confirm('Delete all profile, calibration, session and acuity data in this browser?')) { localStorage.removeItem(STORE_KEY); db = blank(); onboarding(); }
+      const box = $(`<div class="warn" role="alertdialog"><p>Delete your profile, calibration, sessions and acuity results? This can't be undone.</p>
+        <div class="row"><button id="yes">Delete everything</button><button class="secondary" id="no">Cancel</button></div></div>`);
+      el.prepend(box); box.querySelector('#no').focus();
+      box.querySelector('#no').onclick = () => box.remove();
+      box.querySelector('#yes').onclick = async () => {
+        const ids = Object.keys(docs());
+        try { localStorage.removeItem(STORE_KEY); } catch { /* storage unavailable */ }
+        db = blank();
+        if (remote) for (const id of ids) { try { await remote.doc(id).delete(); } catch { /* keep going */ } }
+        onboarding();
+      };
     };
   }
 
-  function exportCsv() {
+  async function exportCsv() {
     const rows = [['type', 'date', 'index', 'contrast_threshold', 'sf_cpd', 'separation_lambda', 'duration_ms', 'speed_threshold_ms', 'logMAR', 'snellen']];
     for (const x of db.sessions) rows.push(['session', x.date, x.index, x.contrast.thresholdContrast.toFixed(4), x.contrast.sf, x.contrast.separation, x.contrast.durationMs, x.speed ? x.speed.thresholdMs : '', '', '']);
     for (const x of db.acuity) rows.push(['acuity', x.date, x.label, '', '', '', '', '', x.logMAR, x.snellen]);
-    const blob = new Blob([rows.map((r) => r.join(',')).join('\n')], { type: 'text/csv' });
-    const link = Object.assign(document.createElement('a'), { href: URL.createObjectURL(blob), download: 'nearfield-data.csv' });
-    link.click(); URL.revokeObjectURL(link.href);
+    const csv = rows.map((r) => r.join(',')).join('\n');
+    const downloads = window.claude?.use ? await claude.use('downloads') : null;
+    if (downloads) {
+      try { await downloads.save({ filename: 'nearfield-data.csv', data: csv }); return; }
+      catch { /* declined: fall through to copy */ }
+    }
+    if (!window.claude?.use) {
+      const link = Object.assign(document.createElement('a'), { href: URL.createObjectURL(new Blob([csv], { type: 'text/csv' })), download: 'nearfield-data.csv' });
+      link.click(); URL.revokeObjectURL(link.href); return;
+    }
+    try { await navigator.clipboard.writeText(csv); home('The CSV was copied to your clipboard.'); }
+    catch { home('The download was declined and copying is blocked here.'); }
   }
 
   // ---------- boot ----------
-  if (!db.profile) onboarding();
-  else if (!db.calib) calibrate();
-  else home();
+  function boot() {
+    if (!db.profile) onboarding();
+    else if (!db.calib) calibrate();
+    else home();
+  }
+  boot();
+  connect();
 })();
